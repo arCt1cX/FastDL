@@ -80,10 +80,11 @@ Measured on a ~100 Mbit/s home line. Same file, hashes verified identical.
 
 - ⚡ **Multi-connection** downloads with dynamic work stealing (no slow "last segment" tail)
 - 🎛️ **Auto connections** (default): starts with 4, doubles while speed keeps improving, stops when it doesn't (max 32). Fast servers get fewer connections, throttled ones get more
-- 🛡️ **Polite by design**: if a server refuses extra connections, FastDL backs off instead of hammering it
+- 🛡️ **Polite by design**: if a server refuses extra connections, FastDL backs off instead of hammering it — and **wins them back** when the limit relaxes (TCP-style: +1, +2, +4… while accepted, long pauses while refused). The popup tells you when the server is the bottleneck
+- 🔔 **Tiny start notice**: a small pill in the corner of the page you are on ("Download started · file · size") that fades away by itself — no window, no focus stealing (can be turned off)
 - ⏯️ **Pause / resume / cancel** from the popup — paused downloads even survive a Chrome or PC restart
 - 🔁 **Keeps going when you close Chrome**: the engine is independent; reopen Chrome and the download is right there in the popup, with progress, pause and cancel
-- 🔍 **Smarter range detection**: many servers answer "here is the whole file" to the first request even though they support parallel ranges — FastDL double-checks instead of giving up and falling back to one connection
+- 🔍 **Smarter range detection**: many servers answer "here is the whole file" to the first request even though they support parallel ranges — FastDL double-checks instead of giving up and falling back to one connection. A single hiccup mid-download no longer drops it to one connection either
 - 🧹 Remove single entries from *Recents*
 - 🍪 **Works with logins**: cookies, referrer and user-agent are forwarded from the browser
 - 🕶️ **Incognito support**: uses the incognito cookie jar, never stores private downloads in history, no file names in notifications
@@ -180,6 +181,8 @@ Per l'incognito: `chrome://extensions` → FastDL → *Dettagli* → **Consenti 
 ### Cosa fa
 - download multi-connessione con connessioni **automatiche** (oppure 4/8/16/32 fisse)
 - **pausa / riprendi / annulla** dal popup; le pause sopravvivono anche al riavvio di Chrome o del PC
+- se il server limita le connessioni, FastDL si fa da parte e **le recupera** appena il limite si allenta; il popup ti dice quando il limite è del server
+- un **avviso piccolo** nell'angolo della pagina quando parte un download, che sparisce da solo (disattivabile)
 - se **chiudi Chrome il download continua**: riaprendo, lo ritrovi nel popup con progresso, pausa e annulla
 - riconosce i server che rispondono "file intero" ma accettano comunque più connessioni
 - cookie e login del browser, cartella personalizzabile, voci dei recenti eliminabili

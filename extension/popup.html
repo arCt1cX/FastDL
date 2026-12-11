@@ -51,6 +51,8 @@
   .dir input { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--bg);
                border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
   .dir input:focus { outline: none; border-color: var(--accent); }
+  .opt { display: flex; align-items: center; gap: 8px; padding: 0 12px 8px; color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+  .opt input { accent-color: var(--accent); margin: 0; }
   footer { border-top: 1px solid var(--line); padding: 8px 12px; color: var(--muted); font-size: 12px; display: flex; gap: 6px; align-items: center; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.ok { background: var(--ok); } .dot.err { background: var(--err); }
@@ -75,6 +77,7 @@
     <label for="outDir">Salva in</label>
     <input id="outDir" type="text" spellcheck="false" placeholder="cartella Download di Windows">
   </div>
+  <label class="opt"><input type="checkbox" id="toast"> Avviso quando parte un download</label>
   <footer><span class="dot" id="dot"></span><span id="status">controllo motore…</span></footer>
   <script src="popup.js"></script>
 </body>

@@ -14,7 +14,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("FastDL")]
 [assembly: System.Reflection.AssemblyProduct("FastDL")]
-[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
 
 namespace FastDL
 {
@@ -34,7 +34,7 @@ namespace FastDL
     abstract class Reporter
     {
         public virtual void Started(string name, string path, long total, bool ranged, bool resumed) { }
-        public virtual void Progress(long done, long total, double speed, int conns) { }
+        public virtual void Progress(long done, long total, double speed, int conns, bool limited) { }
         public virtual void Done(string path, long total, double seconds, double avg) { }
         public virtual void Failed(string msg, bool fallback) { }
         public virtual void Paused(long done, long total) { }
@@ -86,7 +86,15 @@ namespace FastDL
         string finalPath, partPath, statePath;
         FileStream lockFile;
         volatile bool cancelled, rangeBroken, pausing;
-        int active, retired;
+        int active, retired, totalRetired, rangeStrikes, peakActive;
+        volatile bool limited; // il server sta rifiutando connessioni extra (mostrato nel popup)
+
+        void Retire(string why)
+        {
+            Interlocked.Increment(ref retired); Interlocked.Increment(ref totalRetired);
+            limited = true;
+            Program.HostLog("connessione ritirata: " + why);
+        }
         volatile string lastError = "";
 
         public bool DeleteOnCancel;
@@ -377,7 +385,7 @@ namespace FastDL
             try
             {
                 var sb = new StringBuilder();
-                sb.Append("FDL1 ").Append(Thread.VolatileRead(ref active)).Append('\n').Append(total).Append('\n'); // header: versione + connessioni attive
+                sb.Append("FDL1 ").Append(Thread.VolatileRead(ref active)).Append(limited ? " L" : "").Append('\n').Append(total).Append('\n'); // header: versione + connessioni attive
                 lock (sync) foreach (var s in segs) sb.Append(s.Start).Append(' ').Append(s.Pos).Append(' ').Append(s.End).Append('\n');
                 string tmp = statePath + ".tmp";
                 File.WriteAllText(tmp, sb.ToString());
@@ -427,7 +435,7 @@ namespace FastDL
                             double inst = (singleDone - lastD) / (t - lastT);
                             speed = speed <= 0 ? inst : speed * 0.6 + inst * 0.4;
                             lastT = t; lastD = singleDone;
-                            rep.Progress(singleDone, total, speed, 1);
+                            rep.Progress(singleDone, total, speed, 1, false);
                             CheckControl(false);
                         }
                     }
@@ -473,6 +481,7 @@ namespace FastDL
             bool growing = auto;
             double levelSpeed = 0, lastEval = 0;
             long evalD = lastD;
+            double lastRecover = 0, nextRecover = 20, failWait = 10; int retiredSeen = 0, recoverAdd = 1; bool probing = false;
             while (true)
             {
                 bool alive = false;
@@ -502,10 +511,39 @@ namespace FastDL
                 double inst = (d - lastD) / Math.Max(0.001, now - lastT);
                 speed = speed <= 0 ? inst : speed * 0.6 + inst * 0.4;
                 lastD = d; lastT = now;
-                rep.Progress(d, total, speed, active);
+                int act = Thread.VolatileRead(ref active);
+                if (act > peakActive) peakActive = act;
+                if (limited && act >= n) limited = false; // recuperate tutte: niente piu' limite
+                rep.Progress(d, total, speed, act, limited);
                 if (now - lastSave >= 2) { SaveState(); lastSave = now; }
                 CheckControl(true);
 
+                // Recupero (stile TCP): il limite del server spesso e' temporaneo.
+                // prova N connessioni in piu' -> dopo 3 s guarda l'esito:
+                //   accettate -> subito altre, il doppio (1, 2, 4, 8)   rifiutate -> pausa sempre piu' lunga (20, 40, 80, 160 s)
+                if (!growing && totalRetired > 0 && total - d > 8 * MinSplit)
+                {
+                    if (probing && now - lastRecover >= 3)
+                    {
+                        probing = false;
+                        if (totalRetired > retiredSeen) { failWait = Math.Min(failWait * 2, 160); recoverAdd = 1; nextRecover = now + failWait; }
+                        else { recoverAdd = Math.Min(recoverAdd * 2, 8); nextRecover = now; }
+                    }
+                    if (!probing && act < n && now >= nextRecover)
+                    {
+                        // se avevamo concluso "niente piu' pezzi", ultima chance: un altro 200 lo riconferma subito
+                        if (rangeBroken) { rangeBroken = false; Interlocked.Exchange(ref rangeStrikes, 2); }
+                        int add = Math.Max(1, Math.Min(recoverAdd, n - act));
+                        Log("recupero: +" + add + " connessioni (" + act + "/" + n + ")");
+                        for (int i = 0; i < add; i++)
+                        {
+                            var t = new Thread(Worker) { IsBackground = true };
+                            t.Start(new object[] { null, null, null });
+                            threads.Add(t);
+                        }
+                        probing = true; retiredSeen = totalRetired; lastRecover = now;
+                    }
+                }
                 if (growing && now - lastEval >= 1.5)
                 {
                     double sp = (d - evalD) / Math.Max(0.001, now - lastEval);
@@ -545,6 +583,7 @@ namespace FastDL
                 rep.Failed("Download fallito: " + lastError, true);
                 return false;
             }
+            Program.HostLog("fine: connessioni max " + peakActive + " | ritiri " + totalRetired);
             return Finish(sw.Elapsed.TotalSeconds, total - startDone);
         }
 
@@ -633,12 +672,20 @@ namespace FastDL
                         resp = Send(req);
                         Log("resp " + (int)resp.StatusCode);
                         int c = (int)resp.StatusCode;
+                        if (c == 206) Interlocked.Exchange(ref rangeStrikes, 0);
                         if (c != 206)
                         {
                             req.Abort(); req = null; resp = null;
-                            if (c == 200) { rangeBroken = true; lastError = "il server non accetta connessioni parallele"; return false; }
+                            if (c == 200)
+                            {
+                                // un server sotto carico a volte risponde "file intero": e' un rifiuto, non un no definitivo
+                                lastError = "il server ha rifiutato una connessione extra (200)";
+                                if (Interlocked.Increment(ref rangeStrikes) >= 3) { rangeBroken = true; Program.HostLog("il server non accetta piu' connessioni parallele"); }
+                                Retire("risposta 200 a una richiesta a pezzi");
+                                return false;
+                            }
                             lastError = "HTTP " + c;
-                            if (c >= 400 && c < 500 && c != 408 && c != 429) return false;
+                            if (c >= 400 && c < 500 && c != 408 && c != 429) { Retire("HTTP " + c); return false; }
                             throw new WebException(lastError);
                         }
                     }
@@ -679,7 +726,7 @@ namespace FastDL
                 lock (sync) after = seg.Pos;
                 if (after > before) { attempt = -1; continue; } // ha fatto progressi: riparte il conteggio tentativi
                 // nessun byte e altre connessioni lavorano: il server limita le connessioni -> questo worker si ritira
-                if (Thread.VolatileRead(ref active) > 1) { Log("retire"); Interlocked.Increment(ref retired); return false; }
+                if (Thread.VolatileRead(ref active) > 1) { Retire(lastError); return false; }
             }
             return false;
         }
@@ -731,7 +778,7 @@ namespace FastDL
                 + (resumed ? "  |  RIPRESO" : ""));
         }
 
-        public override void Progress(long done, long total, double speed, int conns)
+        public override void Progress(long done, long total, double speed, int conns, bool limited)
         {
             string pct = total > 0 ? ((double)done * 100 / total).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture).PadLeft(5) + "%" : "";
             string eta = "";
@@ -787,9 +834,9 @@ namespace FastDL
             Send(new Dictionary<string, object> { { "type", "start" }, { "name", name }, { "path", path }, { "total", total }, { "ranged", ranged }, { "resumed", resumed } });
         }
 
-        public override void Progress(long done, long total, double speed, int conns)
+        public override void Progress(long done, long total, double speed, int conns, bool limited)
         {
-            Send(new Dictionary<string, object> { { "type", "progress" }, { "done", done }, { "total", total }, { "speed", Math.Round(speed) }, { "conns", conns } });
+            Send(new Dictionary<string, object> { { "type", "progress" }, { "done", done }, { "total", total }, { "speed", Math.Round(speed) }, { "conns", conns }, { "limited", limited } });
         }
 
         public override void Done(string path, long total, double seconds, double avg)
@@ -812,7 +859,7 @@ namespace FastDL
 
     static class Program
     {
-        const string Version = "1.3.1";
+        const string Version = "1.4.0";
 
         static int Main(string[] args)
         {
@@ -872,7 +919,7 @@ namespace FastDL
         // Stato di un download dal disco: running (motore vivo, tiene il .lock), resumable, partial, done, gone
         static Dictionary<string, object> Status(string p)
         {
-            var d = new Dictionary<string, object> { { "type", "status" }, { "state", "gone" }, { "done", -1L }, { "total", -1L }, { "ranged", false }, { "conns", 0 } };
+            var d = new Dictionary<string, object> { { "type", "status" }, { "state", "gone" }, { "done", -1L }, { "total", -1L }, { "ranged", false }, { "conns", 0 }, { "limited", false } };
             if (string.IsNullOrEmpty(p) || !Path.IsPathRooted(p)) return d;
             string part = p + ".fdl", st = p + ".fdl.state", lk = p + ".fdl.lock";
             bool running = false;
@@ -889,6 +936,7 @@ namespace FastDL
                     if (lines.Length >= 2) long.TryParse(lines[1], out total);
                     string[] head = lines.Length > 0 ? lines[0].Split(' ') : new string[0];
                     int cn; if (head.Length > 1 && int.TryParse(head[1], out cn)) d["conns"] = cn;
+                    if (head.Length > 2 && head[2] == "L") d["limited"] = true;
                     long rem = 0; int n = 0;
                     for (int i = 2; i < lines.Length; i++)
                     {

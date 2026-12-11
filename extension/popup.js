@@ -60,6 +60,7 @@ function render(active, recent) {
     else if (j.pausing) meta = 'metto in pausa…';
     else if (j.state === 'starting') meta = 'avvio…';
     else if (!j.ranged) meta = `1 conn  ·  ${pct}${sizes}` + speedEta + '  ·  il server non accetta più connessioni né pausa';
+    else if (j.limited) meta = `limite del server: ${j.conns} conn  ·  ${pct}${sizes}` + speedEta;
     else meta = `${pct}${sizes}  ·  ${fmtSize(j.speed)}/s  ·  ${j.conns} conn` +
       (j.total > 0 && j.speed > 0 ? '  ·  ' + fmtEta((j.total - j.done) / j.speed) : '');
     it.append(el('div', 'meta', meta));
@@ -83,11 +84,12 @@ function render(active, recent) {
 async function load() {
   const [s, l] = await Promise.all([
     chrome.storage.session.get(['active', 'recent']),
-    chrome.storage.local.get(['enabled', 'connections', 'outDir', 'recent'])
+    chrome.storage.local.get(['enabled', 'connections', 'outDir', 'toast', 'recent'])
   ]);
   $('enabled').checked = l.enabled !== false;
   $('conns').value = String(typeof l.connections === 'number' ? l.connections : 0);
   $('outDir').value = l.outDir || '';
+  $('toast').checked = l.toast !== false;
   render(s.active || [], s.recent || l.recent || []);
 }
 
@@ -97,6 +99,7 @@ chrome.storage.onChanged.addListener((ch, area) => {
 $('enabled').onchange = e => chrome.storage.local.set({ enabled: e.target.checked });
 $('conns').onchange = e => chrome.storage.local.set({ connections: +e.target.value });
 $('clear').onclick = () => chrome.runtime.sendMessage({ cmd: 'clear' });
+$('toast').onchange = e => chrome.storage.local.set({ toast: e.target.checked });
 $('outDir').onchange = e => chrome.storage.local.set({ outDir: e.target.value.trim().replace(/^"|"$/g, '') });
 
 chrome.runtime.sendMessage({ cmd: 'ping' }, res => {

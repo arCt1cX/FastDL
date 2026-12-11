@@ -3,16 +3,17 @@ const HOST = 'com.fastdl.host';
 const MIN_SIZE = 2 * 1024 * 1024; // sotto i 2 MB Chrome fa prima da solo
 
 // connections: 0 = auto (il motore aggiunge connessioni finche' la velocita' sale)
-const settings = { enabled: true, connections: 0, outDir: '' };
+const settings = { enabled: true, connections: 0, outDir: '', toast: true };
 let recent = [];
 const jobs = new Map();
 const privatePaths = new Map(); // notifiche incognito: solo in memoria, mai salvate
 let seq = 0;
 
-const ready = chrome.storage.local.get(['enabled', 'connections', 'outDir', 'recent', 'jobs', 'paused']).then(s => {
+const ready = chrome.storage.local.get(['enabled', 'connections', 'outDir', 'toast', 'recent', 'jobs', 'paused']).then(s => {
   if (typeof s.enabled === 'boolean') settings.enabled = s.enabled;
   if (typeof s.connections === 'number') settings.connections = s.connections;
   if (typeof s.outDir === 'string') settings.outDir = s.outDir;
+  if (typeof s.toast === 'boolean') settings.toast = s.toast;
   if (Array.isArray(s.recent)) recent = s.recent;
   // i download sopravvivono al riavvio di Chrome (gli incognito no: mai salvati su disco).
   // Al riavvio chiediamo al motore com'e' messo ognuno: ancora in corso in background, in pausa, finito...
@@ -48,6 +49,7 @@ async function refresh(job) {
     if (st.total > 0) job.total = st.total;
     if (st.ranged) job.ranged = true;
     job.conns = st.conns || (job.ranged ? job.conns : 1);
+    job.limited = !!st.limited;
     job.lastAt = now;
   } else if (st.state === 'resumable') {
     job.state = 'paused'; job.ranged = true; job.speed = 0;
@@ -80,6 +82,7 @@ chrome.storage.onChanged.addListener((ch, area) => {
   if (ch.enabled) settings.enabled = ch.enabled.newValue;
   if (ch.connections) settings.connections = ch.connections.newValue;
   if (ch.outDir) settings.outDir = ch.outDir.newValue || '';
+  if (ch.toast) settings.toast = ch.toast.newValue !== false;
 });
 
 // Intercettiamo in onDeterminingFilename (non onCreated): arriva PRIMA che Chrome mostri
@@ -150,8 +153,9 @@ async function run(job) {
       if (m.resumed) for (const o of [...jobs.values()])
         if (o !== job && o.path === m.path && !o.port) jobs.delete(o.id);
       saveJobs();
+      announce(job, resuming || m.resumed);
     } else if (m.type === 'progress') {
-      job.done = m.done; job.total = m.total; job.speed = m.speed; job.conns = m.conns;
+      job.done = m.done; job.total = m.total; job.speed = m.speed; job.conns = m.conns; job.limited = !!m.limited;
     } else if (m.type === 'paused') {
       job.state = 'paused'; job.done = m.done; job.total = m.total; job.speed = 0; job.conns = 0;
       try { port.disconnect(); } catch {}
@@ -343,7 +347,7 @@ function publish() {
     const active = [...jobs.values()].map(j => ({
       id: j.id, name: j.incognito ? '🕶 download privato' : j.name,
       done: j.done, total: j.total, speed: j.speed, conns: j.conns, state: j.state,
-      ranged: !!j.ranged, pausing: !!j.pausing, cancelling: !!j.cancelling, error: j.error || ''
+      ranged: !!j.ranged, pausing: !!j.pausing, cancelling: !!j.cancelling, error: j.error || '', limited: !!j.limited
     }));
     chrome.storage.session.set({ active, recent }).catch(() => {});
 
@@ -369,4 +373,55 @@ function fmtSize(b) {
   let i = 0; b = b || 0;
   while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
   return (i ? b.toFixed(1) : b.toFixed(0)) + ' ' + u[i];
+}
+
+// ---------- avviso "download avviato" ----------
+// Una pillola piccola in alto a destra nella pagina che stai guardando: si vede subito, sparisce da sola,
+// non ruba il focus e non blocca i clic. Se la pagina non la permette (chrome://, Web Store...), notifica silenziosa.
+async function announce(job, resumed) {
+  if (!settings.toast) return;
+  const title = resumed ? 'Download ripreso' : 'Download avviato';
+  const name = job.incognito ? 'download privato' : job.name;
+  const sub = name + (job.total > 0 ? '  ·  ' + fmtSize(job.total) : '');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab || !/^https?:/i.test(tab.url || '') || !!tab.incognito !== !!job.incognito) throw 0;
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: fastdlToast, args: [title, sub] });
+  } catch {
+    chrome.notifications.create('fdl-start:' + job.id, {
+      type: 'basic', iconUrl: 'icons/128.png', title: 'FastDL · ' + title, message: sub, silent: true, priority: -1
+    });
+    setTimeout(() => chrome.notifications.clear('fdl-start:' + job.id), 4000);
+  }
+}
+
+// gira dentro la pagina: tutto isolato in uno shadow DOM, nessuno stile della pagina lo tocca (e viceversa)
+function fastdlToast(title, sub) {
+  const ID = 'fastdl-toast-host';
+  const old = document.getElementById(ID); if (old) old.remove();
+  const host = document.createElement('div');
+  host.id = ID;
+  host.style.cssText = 'all:initial;position:fixed;top:14px;right:14px;z-index:2147483647;pointer-events:none;';
+  const root = host.attachShadow({ mode: 'closed' });
+  root.innerHTML = `<style>
+    .t{display:flex;align-items:center;gap:10px;max-width:300px;padding:9px 14px 9px 10px;border-radius:12px;
+       font:13px/1.35 "Segoe UI",system-ui,sans-serif;color:#111827;background:rgba(255,255,255,.97);
+       border:1px solid #e5e7eb;box-shadow:0 6px 24px rgba(0,0,0,.14);
+       transform:translateY(-8px);opacity:0;transition:transform .25s ease,opacity .25s ease}
+    .t.in{transform:none;opacity:1}
+    .i{flex:none;width:26px;height:26px;border-radius:8px;background:#2563eb;display:grid;place-items:center}
+    b{display:block;font-weight:600}
+    span{display:block;color:#6b7280;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px}
+    @media (prefers-color-scheme:dark){.t{color:#f4f4f5;background:rgba(24,24,27,.97);border-color:#2e2e33}span{color:#a1a1aa}}
+    @media (prefers-reduced-motion:reduce){.t{transition:none}}
+  </style>
+  <div class="t" role="status"><div class="i"><svg width="14" height="14" viewBox="0 0 16 16" fill="#fff">
+  <path d="M6.6 2h2.8v5.6h2.6L8 12 4 7.6h2.6z"/><rect x="3.4" y="12.8" width="9.2" height="1.6" rx=".6"/></svg></div>
+  <div><b></b><span></span></div></div>`;
+  root.querySelector('b').textContent = title + '  ·  FastDL';
+  root.querySelector('span').textContent = sub;
+  (document.body || document.documentElement).appendChild(host);
+  const t = root.querySelector('.t');
+  requestAnimationFrame(() => t.classList.add('in'));
+  setTimeout(() => { t.classList.remove('in'); setTimeout(() => host.remove(), 300); }, 3200);
 }
